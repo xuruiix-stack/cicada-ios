@@ -2,6 +2,7 @@ import Accelerate
 import AVFoundation
 import CoreML
 import Foundation
+import SwiftUI
 import os
 
 // 说话人分离 (speaker diarization): each heard segment's audio becomes a voiceprint
@@ -179,6 +180,18 @@ struct VoiceClusterer {
     static let startNew: Float = Float(CicadaTuning.startNewThreshold)
 
     private(set) var sums: [[Float]] = []
+    /// The first `knownCount` voices are people the user named in earlier meetings
+    /// (SpeakerLibrary), seeded before the first line arrives. They are matched with a
+    /// stricter threshold than voices found in this recording.
+    private let knownCount: Int
+
+    /// `exact`: the caller's lines will carry every voice this run labels, in order (the
+    /// file rebuild), so SpeakerLibrary may only attach the run to a session that matches it.
+    init(exact: Bool = false) {
+        let known = SpeakerLibrary.shared.beginRun(exact: exact)
+        sums = known.map { $0.sum }
+        knownCount = known.count
+    }
 
     /// The user said two voices are one: later lines like either go to `into`.
     mutating func merge(_ from: Int, into: Int) {
@@ -189,22 +202,258 @@ struct VoiceClusterer {
 
     mutating func label(_ v: [Float], seconds: Double) -> Int? {
         var best = -1, bestSim: Float = -1
+        var closestNew: Float = -1   // the closest voice first heard in this recording
         for (i, s) in sums.enumerated() {
             var dot: Float = 0, sq: Float = 0
             vDSP_dotpr(v, 1, s, 1, &dot, vDSP_Length(v.count))
             vDSP_svesq(s, 1, &sq, vDSP_Length(s.count))
             let sim = dot / max(sq.squareRoot(), .ulpOfOne)
-            if sim > bestSim { bestSim = sim; best = i }
+            if i >= knownCount, sim > closestNew { closestNew = sim }
+            let need = i < knownCount ? SpeakerLibrary.joinThreshold : Self.join
+            if sim >= need, sim > bestSim { bestSim = sim; best = i }
         }
-        if best >= 0, bestSim >= Self.join {
+        if best >= 0 {
             vDSP_vadd(sums[best], 1, v, 1, &sums[best], 1, vDSP_Length(v.count))
+            SpeakerLibrary.shared.record(voice: best, vector: v)
             return best
         }
-        if seconds >= Self.newSeconds, sums.isEmpty || bestSim < Self.startNew {
+        if seconds >= Self.newSeconds, closestNew < Self.startNew {
             sums.append(v)
+            SpeakerLibrary.shared.record(voice: sums.count - 1, vector: v)
             return sums.count - 1
         }
         return nil
+    }
+}
+
+// MARK: - Voices that persist across meetings
+
+/// A person the user has named. `parts` holds one voiceprint sum per meeting voice the
+/// user gave this name to, keyed "sessionID:voice", so renaming or deleting a meeting
+/// takes its contribution back out instead of leaving it mixed in.
+struct KnownVoice: Codable, Equatable {
+    var name: String
+    var parts: [String: [Float]]
+
+    var sum: [Float] {
+        let dims = CicadaTuning.voiceprintDims
+        var total = [Float](repeating: 0, count: dims)
+        for p in parts.values where p.count == dims {
+            for i in 0..<dims { total[i] += p[i] }
+        }
+        return total
+    }
+}
+
+/// The names the app remembers across meetings, and the voiceprints behind them. Stored
+/// only on this device (Application Support), never uploaded. A voice joins the library
+/// only when the user names it; a name the app filled in by itself is not enrolled again.
+final class SpeakerLibrary: @unchecked Sendable {
+    static let shared = SpeakerLibrary()
+    /// Stricter than the 0.5 that groups voices inside one meeting: a wrong name is worse
+    /// than a number. Tune against real meetings.
+    static let joinThreshold: Float = 0.6
+
+    private struct Ledger: Codable {
+        var sums: [String: [Float]]   // voice number in that meeting → its voiceprint sum
+        var auto: [String: String]    // voice number → the name the app filled in
+    }
+    private struct Stored: Codable {
+        var voices: [KnownVoice] = []
+        var ledger: [String: Ledger] = [:]
+    }
+    /// The clustering run in progress: what each voice gained, in the order lines were labelled.
+    private struct Run {
+        var exact: Bool
+        var names: [Int: String] = [:]
+        var gained: [Int: [Float]] = [:]
+        var sequence: [Int] = []
+        var at = Date()
+    }
+
+    private let lock = NSLock()
+    private let url: URL
+    private var stored = Stored()
+    private var run: Run?
+
+    private init() {
+        let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("Cicada", isDirectory: true)
+        try? FileManager.default.createDirectory(at: support, withIntermediateDirectories: true)
+        url = support.appendingPathComponent("KnownVoices.json")
+        if let d = try? Data(contentsOf: url), let s = try? JSONDecoder().decode(Stored.self, from: d) {
+            stored = s
+        }
+    }
+
+    var names: [String] {
+        lock.lock(); defer { lock.unlock() }
+        return stored.voices.map { $0.name }
+    }
+
+    /// Starts a clustering run seeded with the known voices; returns them in seed order.
+    func beginRun(exact: Bool) -> [KnownVoice] {
+        lock.lock(); defer { lock.unlock() }
+        let usable = stored.voices.filter { v in v.sum.contains { $0 != 0 } }
+        var r = Run(exact: exact)
+        for (i, v) in usable.enumerated() { r.names[i] = v.name }
+        run = r
+        return usable
+    }
+
+    func record(voice: Int, vector: [Float]) {
+        lock.lock(); defer { lock.unlock() }
+        guard var r = run else { return }
+        var g = r.gained[voice] ?? [Float](repeating: 0, count: vector.count)
+        for i in 0..<min(g.count, vector.count) { g[i] += vector[i] }
+        r.gained[voice] = g
+        r.sequence.append(voice)
+        r.at = Date()
+        run = r
+    }
+
+    /// Called by SessionStore.save for every save. Attaches the finished clustering run to the
+    /// session it belongs to (names for recognised voices, voiceprints kept for later naming),
+    /// then keeps the library in step with the names the user has given in that session.
+    func reconcile(_ s: inout Session) {
+        lock.lock(); defer { lock.unlock() }
+        var changed = false
+        if let r = run {
+            if Date().timeIntervalSince(r.at) > 120 {
+                run = nil
+            } else if matches(r, s.lines) {
+                run = nil
+                dropSessionLocked(s.id)
+                var auto: [String: String] = [:]
+                for i in s.lines.indices {
+                    guard let v = s.lines[i].voice, let name = r.names[v],
+                          s.lines[i].speakerName == nil else { continue }
+                    s.lines[i].speakerName = name
+                    auto[String(v)] = name
+                }
+                var sums: [String: [Float]] = [:]
+                for (v, g) in r.gained { sums[String(v)] = g }
+                stored.ledger[s.id] = Ledger(sums: sums, auto: auto)
+                changed = true
+            }
+        }
+        if let entry = stored.ledger[s.id] {
+            for (key, sum) in entry.sums {
+                guard let v = Int(key) else { continue }
+                let named = s.lines.first(where: { $0.voice == v && $0.speakerName?.isEmpty == false })?.speakerName
+                let part = "\(s.id):\(key)"
+                if let name = named, name != entry.auto[key] {
+                    if enrollLocked(name: name, part: part, sum: sum) { changed = true }
+                } else if unenrollLocked(part: part) {
+                    changed = true
+                }
+            }
+        }
+        if changed { persistLocked() }
+    }
+
+    /// The meeting was deleted: its voiceprints leave the library with it.
+    func forgetSession(_ id: String) {
+        lock.lock(); defer { lock.unlock() }
+        dropSessionLocked(id)
+        persistLocked()
+    }
+
+    func remove(name: String) {
+        lock.lock(); defer { lock.unlock() }
+        for v in stored.voices where v.name == name {
+            for part in v.parts.keys {
+                let bits = part.split(separator: ":", maxSplits: 1).map(String.init)
+                if bits.count == 2 { stored.ledger[bits[0]]?.sums[bits[1]] = nil }
+            }
+        }
+        stored.voices.removeAll { $0.name == name }
+        persistLocked()
+    }
+
+    func removeAll() {
+        lock.lock(); defer { lock.unlock() }
+        stored = Stored()
+        persistLocked()
+    }
+
+    private func matches(_ r: Run, _ lines: [TranscriptLine]) -> Bool {
+        let seq = lines.compactMap { $0.voice }
+        guard !seq.isEmpty, !r.sequence.isEmpty else { return false }
+        if r.exact { return seq == r.sequence }
+        return Set(seq).isSubset(of: Set(r.sequence))
+    }
+
+    private func enrollLocked(name: String, part: String, sum: [Float]) -> Bool {
+        if let i = stored.voices.firstIndex(where: { $0.name == name }), stored.voices[i].parts[part] == sum {
+            return false
+        }
+        _ = unenrollLocked(part: part)
+        if let i = stored.voices.firstIndex(where: { $0.name == name }) {
+            stored.voices[i].parts[part] = sum
+        } else {
+            stored.voices.append(KnownVoice(name: name, parts: [part: sum]))
+        }
+        return true
+    }
+
+    private func unenrollLocked(part: String) -> Bool {
+        var removed = false
+        for i in stored.voices.indices where stored.voices[i].parts[part] != nil {
+            stored.voices[i].parts[part] = nil
+            removed = true
+        }
+        stored.voices.removeAll { $0.parts.isEmpty }
+        return removed
+    }
+
+    private func dropSessionLocked(_ id: String) {
+        stored.ledger[id] = nil
+        let prefix = id + ":"
+        for i in stored.voices.indices {
+            for part in stored.voices[i].parts.keys where part.hasPrefix(prefix) {
+                stored.voices[i].parts[part] = nil
+            }
+        }
+        stored.voices.removeAll { $0.parts.isEmpty }
+    }
+
+    private func persistLocked() {
+        if let d = try? JSONEncoder().encode(stored) {
+            try? d.write(to: url, options: .atomic)
+        }
+    }
+}
+
+/// Settings page: the names the app remembers across meetings, with delete.
+struct KnownVoicesView: View {
+    @State private var names = SpeakerLibrary.shared.names
+
+    var body: some View {
+        List {
+            Section {
+                if names.isEmpty {
+                    Text("还没有记住的声音。给转写里的说话人起名后，之后的会议会自动认出 TA。")
+                        .font(.footnote).foregroundStyle(.secondary)
+                }
+                ForEach(names, id: \.self) { name in Text(name) }
+                    .onDelete { offsets in
+                        for i in offsets { SpeakerLibrary.shared.remove(name: names[i]) }
+                        names = SpeakerLibrary.shared.names
+                    }
+            } footer: {
+                Text("声纹只保存在这台设备上，不会上传。")
+            }
+            if !names.isEmpty {
+                Section {
+                    Button("清除全部", role: .destructive) {
+                        SpeakerLibrary.shared.removeAll()
+                        names = []
+                    }
+                }
+            }
+        }
+        .navigationTitle("已记住的声音")
     }
 }
 
@@ -432,7 +681,7 @@ final class SpeakerTagger {
             throw FileSpeakerError.invalidFormat
         }
         var gate = FileVoiceGate()
-        var clusterer = VoiceClusterer()
+        var clusterer = VoiceClusterer(exact: true)
         var lines: [TranscriptLine] = []
         let emit = { (t: Double, samples: [Float]) in
             var line = TranscriptLine(t: t, src: "")
