@@ -1766,6 +1766,9 @@ struct SettingsView: View {
                     Button("Choose folder…") { pickFolder() }
                 }
             }
+            Section("Speakers") {
+                NavigationLink("已记住的声音") { KnownVoicesView() }
+            }
             Section("Privacy") {
                 Text("Recordings and notes stay on this device. Audio is sent only to the service you configure above.")
                     .font(.footnote).foregroundStyle(Ink.secondary)
