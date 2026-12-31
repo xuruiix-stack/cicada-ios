@@ -70,7 +70,10 @@ final class SessionStore: ObservableObject {
         }.sorted { $0.startedAt > $1.startedAt }
     }
 
-    func save(_ s: Session) {
+    func save(_ session: Session) {
+        var s = session
+        // Voices named in earlier meetings label this one; names given here join the library.
+        SpeakerLibrary.shared.reconcile(&s)
         if let i = sessions.firstIndex(where: { $0.id == s.id }) { sessions[i] = s }
         else { sessions.insert(s, at: 0) }
         if let d = try? JSONEncoder().encode(s) {
@@ -79,6 +82,7 @@ final class SessionStore: ObservableObject {
     }
     func delete(_ s: Session) {
         sessions.removeAll { $0.id == s.id }
+        SpeakerLibrary.shared.forgetSession(s.id)
         try? FileManager.default.removeItem(at: dir.appendingPathComponent("\(s.id).json"))
         if let f = s.audioFile { try? FileManager.default.removeItem(at: audioDir.appendingPathComponent(f)) }
         if let f = s.importSourceFile { try? FileManager.default.removeItem(at: importsDir.appendingPathComponent(f)) }
